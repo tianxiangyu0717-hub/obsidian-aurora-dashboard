@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.7
+
+- Group densely connected notes into separate galaxies based on their resolved links, with isolated notes around the perimeter.
+- Highlight one galaxy at a time, toggle links between galaxies, and reset the 3D camera from the graph card.
+- Preserve note tooltips, click-to-open navigation, and the isolated Canvas 2D renderer.
+
 ## 0.3.5
 
 - Preserve the configured Todo file path in an independent plugin-local backup.

@@ -7,6 +7,14 @@ import {
   normalizeTodoFilePath
 } from "./core";
 import { DetailModal, type DetailItem } from "./detail-modal";
+import {
+  allGalaxies,
+  createGalaxyLayout,
+  isolatedGalaxy,
+  isolatedGalaxyColor,
+  type GalaxyGroup,
+  type GalaxyNodePosition
+} from "./galaxy-layout";
 import type AuroraDashboardPlugin from "./main";
 import type {
   DailyActivity,
@@ -527,40 +535,65 @@ export class AuroraDashboardView extends ItemView {
     }
 
     this.disposeGalaxyGraph();
-    const body = surface.createDiv("aurora-galaxy-graph");
+    const wrapper = surface.createDiv("aurora-galaxy-wrap");
+    const body = wrapper.createDiv("aurora-galaxy-graph");
     if (snapshot.nodes.length === 0) {
-      body.createDiv({ cls: "aurora-empty-state", text: "还没有可展示的连接" });
+      body.createDiv({ cls: "aurora-empty-state", text: "还没有可展示的笔记" });
       return;
     }
 
-    const nodes: GalaxyNode[] = snapshot.nodes.map((node) => ({
-      id: node.file.path,
-      file: node.file,
-      degree: node.degree,
-      color: galaxyColor(node.file.path)
-    }));
-    const links: GalaxyLink[] = snapshot.edges.map((edge) => ({
-      source: edge.source,
-      target: edge.target
-    }));
     // Keep this renderer Canvas 2D-only. A second WebGL graph in Obsidian's
     // Electron renderer can evict the native graph's GPU context.
-    const scene = createGalaxyScene(nodes, links);
+    const scene = createGalaxyScene(snapshot);
     const canvas = body.createEl("canvas", {
       cls: "aurora-galaxy-canvas",
       attr: {
         role: "img",
-        "aria-label": "可旋转和缩放的 3D 星河知识图谱"
+        tabindex: "0",
+        "aria-label": "3D 知识图谱。方向键旋转，加减键缩放，0 重置视角。"
       }
     });
     const tooltip = body.createDiv("aurora-galaxy-tooltip");
     tooltip.hide();
+    const controls = wrapper.createDiv("aurora-galaxy-controls");
+    const groupControl = controls.createDiv("aurora-galaxy-group");
+    const groupMarker = groupControl.createSpan("aurora-galaxy-group-marker");
+    const groupSelect = groupControl.createEl("select", {
+      cls: "dropdown",
+      attr: { "aria-label": "高亮星系" }
+    });
+    groupSelect.createEl("option", {
+      text: scene.groups.length ? `全部 · ${scene.groups.length} 个星系` : "全部笔记",
+      attr: { value: String(allGalaxies) }
+    });
+    scene.groups.forEach((group, index) => {
+      groupSelect.createEl("option", {
+        text: `${galaxyGroupLabel(index)} · ${group.size} 篇`,
+        attr: { value: String(index) }
+      });
+    });
+    if (scene.isolatedCount) {
+      groupSelect.createEl("option", {
+        text: `孤立笔记 · ${scene.isolatedCount} 篇`,
+        attr: { value: String(isolatedGalaxy) }
+      });
+    }
+    const linksButton = controls.createEl("button", {
+      cls: "aurora-galaxy-button",
+      attr: { type: "button", "aria-label": "跨星系连线", "aria-pressed": "true", title: "跨星系连线" }
+    });
+    linksButton.hidden = scene.groups.length < 2;
+    setIcon(linksButton, "network");
+    const resetButton = controls.createEl("button", {
+      cls: "aurora-galaxy-button",
+      attr: { type: "button", "aria-label": "重置图谱视角", title: "重置视角" }
+    });
+    setIcon(resetButton, "rotate-ccw");
+
     let points: GalaxyCanvasPoint[] = [];
-    const camera: GalaxyCamera = {
-      yaw: -0.42,
-      pitch: 0.18,
-      zoom: 1.18
-    };
+    const camera: GalaxyCamera = { ...defaultGalaxyCamera };
+    let selectedGroup = allGalaxies;
+    let crossLinks = true;
     let animationFrame = 0;
     let lastFrame = 0;
     let visible = true;
@@ -574,7 +607,9 @@ export class AuroraDashboardView extends ItemView {
         canvas,
         scene,
         camera,
-        reduceMotion ? 0 : time / 1000
+        reduceMotion ? 0 : time / 1000,
+        selectedGroup,
+        crossLinks
       );
       lastFrame = time;
     };
@@ -623,6 +658,29 @@ export class AuroraDashboardView extends ItemView {
     draw();
     scheduleAnimation();
 
+    const handleGroupChange = (): void => {
+      selectedGroup = Number(groupSelect.value);
+      const color = selectedGroup === isolatedGalaxy
+        ? isolatedGalaxyColor
+        : scene.groups[selectedGroup]?.color;
+      groupMarker.setCssProps({ "--aurora-galaxy-group-color": color ?? "" });
+      tooltip.hide();
+      draw();
+    };
+    const handleLinkToggle = (): void => {
+      crossLinks = !crossLinks;
+      linksButton.setAttribute("aria-pressed", String(crossLinks));
+      draw();
+    };
+    const resetCamera = (): void => {
+      Object.assign(camera, defaultGalaxyCamera);
+      tooltip.hide();
+      draw();
+    };
+    groupSelect.addEventListener("change", handleGroupChange);
+    linksButton.addEventListener("click", handleLinkToggle);
+    resetButton.addEventListener("click", resetCamera);
+
     const nearestNode = (
       event: PointerEvent | MouseEvent
     ): GalaxyCanvasPoint | null => {
@@ -631,26 +689,33 @@ export class AuroraDashboardView extends ItemView {
       const y = event.clientY - rect.top;
       let nearest: GalaxyCanvasPoint | null = null;
       let nearestDistance = Number.POSITIVE_INFINITY;
-      points
-        .slice()
-        .sort((left, right) => left.depth - right.depth)
-        .forEach((point) => {
-          const distance = Math.hypot(point.x - x, point.y - y);
-          if (
-            distance <= Math.max(10, point.radius + 5) &&
-            distance < nearestDistance
-          ) {
-            nearest = point;
-            nearestDistance = distance;
-          }
-        });
+      for (const point of points) {
+        if (selectedGroup !== allGalaxies && point.node.group !== selectedGroup) continue;
+        const distance = Math.hypot(point.x - x, point.y - y);
+        if (distance > Math.max(8, point.radius + 4)) continue;
+        if (distance < nearestDistance || (distance === nearestDistance && nearest && point.depth < nearest.depth)) {
+          nearest = point;
+          nearestDistance = distance;
+        }
+      }
       return nearest;
     };
     let pointerId: number | null = null;
     let pointerX = 0;
     let pointerY = 0;
     let dragDistance = 0;
+    const rotate = (yaw: number, pitch: number): void => {
+      camera.yaw += yaw;
+      camera.pitch = Math.max(
+        -Math.PI * 0.42,
+        Math.min(Math.PI * 0.42, camera.pitch + pitch)
+      );
+    };
+    const zoom = (delta: number): void => {
+      camera.zoom = Math.max(0.5, Math.min(3.5, camera.zoom * Math.exp(delta)));
+    };
     const handlePointerDown = (event: PointerEvent): void => {
+      if (!event.isPrimary || event.button !== 0) return;
       pointerId = event.pointerId;
       pointerX = event.clientX;
       pointerY = event.clientY;
@@ -665,11 +730,7 @@ export class AuroraDashboardView extends ItemView {
         pointerX = event.clientX;
         pointerY = event.clientY;
         dragDistance += Math.abs(deltaX) + Math.abs(deltaY);
-        camera.yaw += deltaX * 0.008;
-        camera.pitch = Math.max(
-          -Math.PI * 0.42,
-          Math.min(Math.PI * 0.42, camera.pitch + deltaY * 0.008)
-        );
+        rotate(deltaX * 0.008, deltaY * 0.008);
         draw();
         tooltip.hide();
         return;
@@ -680,10 +741,12 @@ export class AuroraDashboardView extends ItemView {
         tooltip.hide();
         return;
       }
-      tooltip.setText(`${point.node.file.basename} · ${point.node.degree} 个连接`);
+      tooltip.setText(
+        `${point.node.file.basename} · ${point.node.degree} 条连接 · ${galaxyGroupLabel(point.node.group)}`
+      );
       tooltip.setCssProps({
-        "--aurora-tooltip-left": `${Math.min(body.clientWidth - 170, point.x + 10)}px`,
-        "--aurora-tooltip-top": `${Math.max(42, point.y - 22)}px`
+        "--aurora-tooltip-left": `${Math.max(6, Math.min(body.clientWidth - 170, point.x + 10))}px`,
+        "--aurora-tooltip-top": `${Math.max(6, point.y - 22)}px`
       });
       tooltip.show();
     };
@@ -709,19 +772,35 @@ export class AuroraDashboardView extends ItemView {
     };
     const handleWheel = (event: WheelEvent): void => {
       event.preventDefault();
-      camera.zoom = Math.max(
-        0.72,
-        Math.min(2.5, camera.zoom * Math.exp(-event.deltaY * 0.0012))
-      );
+      zoom(-event.deltaY * (event.deltaMode === 1 ? 16 : 1) * 0.0012);
+      tooltip.hide();
+      draw();
+    };
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      switch (event.key) {
+        case "ArrowLeft": rotate(-0.1, 0); break;
+        case "ArrowRight": rotate(0.1, 0); break;
+        case "ArrowUp": rotate(0, -0.1); break;
+        case "ArrowDown": rotate(0, 0.1); break;
+        case "=":
+        case "+": zoom(0.13); break;
+        case "-": zoom(-0.13); break;
+        case "0": Object.assign(camera, defaultGalaxyCamera); break;
+        default: return;
+      }
+      event.preventDefault();
+      tooltip.hide();
       draw();
     };
     canvas.addEventListener("pointerdown", handlePointerDown);
     canvas.addEventListener("pointermove", handlePointerMove);
     canvas.addEventListener("pointerup", finishPointer);
     canvas.addEventListener("pointercancel", finishPointer);
+    canvas.addEventListener("lostpointercapture", finishPointer);
     canvas.addEventListener("pointerleave", handlePointerLeave);
     canvas.addEventListener("click", handleClick);
     canvas.addEventListener("wheel", handleWheel, { passive: false });
+    canvas.addEventListener("keydown", handleKeyDown);
 
     const dispose = (): void => {
       if (disposed) return;
@@ -730,16 +809,21 @@ export class AuroraDashboardView extends ItemView {
       intersectionObserver.disconnect();
       if (animationFrame) window.cancelAnimationFrame(animationFrame);
       document.removeEventListener("visibilitychange", handleVisibility);
+      groupSelect.removeEventListener("change", handleGroupChange);
+      linksButton.removeEventListener("click", handleLinkToggle);
+      resetButton.removeEventListener("click", resetCamera);
       canvas.removeEventListener("pointerdown", handlePointerDown);
       canvas.removeEventListener("pointermove", handlePointerMove);
       canvas.removeEventListener("pointerup", finishPointer);
       canvas.removeEventListener("pointercancel", finishPointer);
+      canvas.removeEventListener("lostpointercapture", finishPointer);
       canvas.removeEventListener("pointerleave", handlePointerLeave);
       canvas.removeEventListener("click", handleClick);
       canvas.removeEventListener("wheel", handleWheel);
-      body.remove();
+      canvas.removeEventListener("keydown", handleKeyDown);
+      wrapper.remove();
     };
-    this.galaxyGraphResource = { key: graphKey, body, dispose };
+    this.galaxyGraphResource = { key: graphKey, body: wrapper, dispose };
   }
 
   private renderHeatmap(
@@ -1186,19 +1270,10 @@ interface GalaxyGraphResource {
   dispose: () => void;
 }
 
-interface GalaxyNode {
+interface GalaxyNode extends GalaxyNodePosition {
   id: string;
   file: TFile;
   degree: number;
-  color: string;
-  x?: number;
-  y?: number;
-  z?: number;
-}
-
-interface GalaxyLink {
-  source: string;
-  target: string;
 }
 
 interface ResolvedGalaxyLink {
@@ -1220,12 +1295,22 @@ interface GalaxyScene {
   nodes: GalaxyNode[];
   links: ResolvedGalaxyLink[];
   stars: GalaxyStar[];
+  groups: GalaxyGroup[];
+  isolatedCount: number;
+  extentX: number;
+  extentY: number;
 }
 
 interface GalaxyCamera {
   yaw: number;
   pitch: number;
   zoom: number;
+}
+
+const defaultGalaxyCamera: GalaxyCamera = { yaw: -0.13, pitch: 0.12, zoom: 1.02 };
+
+function galaxyGroupLabel(group: number): string {
+  return group === isolatedGalaxy ? "孤立笔记" : `星系 ${group + 1}`;
 }
 
 interface GalaxyCanvasPoint {
@@ -1258,31 +1343,23 @@ function knowledgeGraphKey(snapshot: KnowledgeGraphSnapshot): string {
   return `${snapshot.nodes.length}:${snapshot.edges.length}:${hash >>> 0}`;
 }
 
-function createGalaxyScene(
-  nodes: GalaxyNode[],
-  links: GalaxyLink[]
-): GalaxyScene {
-  const maxDegree = Math.max(1, ...nodes.map((node) => node.degree));
-  nodes.forEach((node) => {
-    const random = seededRandom(stableHash(node.id));
-    const theta = random() * Math.PI * 2;
-    const phi = Math.acos(2 * random() - 1);
-    const degreeWeight = Math.sqrt(node.degree / maxDegree);
-    const radius = 34 + (1 - degreeWeight) * 145 + random() * 34;
-    node.x = radius * Math.sin(phi) * Math.cos(theta);
-    node.y = radius * Math.cos(phi) * 0.86;
-    node.z = radius * Math.sin(phi) * Math.sin(theta);
-  });
-
+function createGalaxyScene(snapshot: KnowledgeGraphSnapshot): GalaxyScene {
+  const input = snapshot.nodes.map(({ file }) => ({ id: file.path }));
+  const layout = createGalaxyLayout(input, snapshot.edges, (id) => seededRandom(stableHash(id)));
+  const nodes = snapshot.nodes.map(({ file, degree }): GalaxyNode => ({
+    id: file.path,
+    file,
+    degree,
+    ...layout.positions.get(file.path)!
+  }));
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
-  const resolvedLinks = links.flatMap((link, index): ResolvedGalaxyLink[] => {
+  const links = snapshot.edges.flatMap((link, index): ResolvedGalaxyLink[] => {
     const source = nodeById.get(link.source);
     const target = nodeById.get(link.target);
     if (!source || !target) return [];
     return [{ source, target, phase: (index * 0.61803398875) % 1 }];
   });
 
-  relaxGalaxyLayout(nodes, resolvedLinks);
   const random = seededRandom(0x51f15e);
   const starColors = ["#f8f5ff", "#ff63a7", "#a884ff", "#66d9ff"];
   const stars = Array.from({ length: 190 }, (): GalaxyStar => {
@@ -1298,122 +1375,25 @@ function createGalaxyScene(
       color: starColors[Math.floor(random() * starColors.length)]!
     };
   });
-  return { nodes, links: resolvedLinks, stars };
-}
-
-function relaxGalaxyLayout(
-  nodes: GalaxyNode[],
-  links: ResolvedGalaxyLink[]
-): void {
-  const forceX = new Float32Array(nodes.length);
-  const forceY = new Float32Array(nodes.length);
-  const forceZ = new Float32Array(nodes.length);
-  const nodeIndex = new Map(nodes.map((node, index) => [node, index]));
-  for (let iteration = 0; iteration < 36; iteration += 1) {
-    forceX.fill(0);
-    forceY.fill(0);
-    forceZ.fill(0);
-    for (let left = 0; left < nodes.length; left += 1) {
-      const a = nodes[left]!;
-      const ax = a.x ?? 0;
-      const ay = a.y ?? 0;
-      const az = a.z ?? 0;
-      forceX[left] = (forceX[left] ?? 0) - ax * 0.0018;
-      forceY[left] = (forceY[left] ?? 0) - ay * 0.0018;
-      forceZ[left] = (forceZ[left] ?? 0) - az * 0.0018;
-      for (let right = left + 1; right < nodes.length; right += 1) {
-        const b = nodes[right]!;
-        const dx = ax - (b.x ?? 0);
-        const dy = ay - (b.y ?? 0);
-        const dz = az - (b.z ?? 0);
-        const distanceSquared = dx * dx + dy * dy + dz * dz + 36;
-        const strength = 68 / distanceSquared;
-        forceX[left] = (forceX[left] ?? 0) + dx * strength;
-        forceY[left] = (forceY[left] ?? 0) + dy * strength;
-        forceZ[left] = (forceZ[left] ?? 0) + dz * strength;
-        forceX[right] = (forceX[right] ?? 0) - dx * strength;
-        forceY[right] = (forceY[right] ?? 0) - dy * strength;
-        forceZ[right] = (forceZ[right] ?? 0) - dz * strength;
-      }
-    }
-    links.forEach((link) => {
-      const sourceIndex = nodeIndex.get(link.source);
-      const targetIndex = nodeIndex.get(link.target);
-      if (sourceIndex === undefined || targetIndex === undefined) return;
-      const dx = (link.target.x ?? 0) - (link.source.x ?? 0);
-      const dy = (link.target.y ?? 0) - (link.source.y ?? 0);
-      const dz = (link.target.z ?? 0) - (link.source.z ?? 0);
-      const distance = Math.max(1, Math.hypot(dx, dy, dz));
-      const spring = (distance - 48) * 0.0065;
-      const fx = (dx / distance) * spring;
-      const fy = (dy / distance) * spring;
-      const fz = (dz / distance) * spring;
-      forceX[sourceIndex] = (forceX[sourceIndex] ?? 0) + fx;
-      forceY[sourceIndex] = (forceY[sourceIndex] ?? 0) + fy;
-      forceZ[sourceIndex] = (forceZ[sourceIndex] ?? 0) + fz;
-      forceX[targetIndex] = (forceX[targetIndex] ?? 0) - fx;
-      forceY[targetIndex] = (forceY[targetIndex] ?? 0) - fy;
-      forceZ[targetIndex] = (forceZ[targetIndex] ?? 0) - fz;
-    });
-    const step = 0.82 - iteration * 0.012;
-    nodes.forEach((node, index) => {
-      node.x = (node.x ?? 0) + forceX[index]! * step;
-      node.y = (node.y ?? 0) + forceY[index]! * step;
-      node.z = (node.z ?? 0) + forceZ[index]! * step;
-    });
-  }
-
-  const positionedNodes = nodes.filter((node) => node.degree > 0);
-  const layoutNodes = positionedNodes.length > 0 ? positionedNodes : nodes;
-  if (layoutNodes.length === 0) return;
-  const center = layoutNodes.reduce(
-    (sum, node) => ({
-      x: sum.x + (node.x ?? 0),
-      y: sum.y + (node.y ?? 0),
-      z: sum.z + (node.z ?? 0)
-    }),
-    { x: 0, y: 0, z: 0 }
-  );
-  center.x /= layoutNodes.length;
-  center.y /= layoutNodes.length;
-  center.z /= layoutNodes.length;
-  nodes.forEach((node) => {
-    node.x = (node.x ?? 0) - center.x;
-    node.y = (node.y ?? 0) - center.y;
-    node.z = (node.z ?? 0) - center.z;
-  });
-  const radii = layoutNodes
-    .map((node) => Math.hypot(node.x ?? 0, node.y ?? 0, node.z ?? 0))
-    .sort((left, right) => left - right);
-  const percentileRadius =
-    radii[Math.min(radii.length - 1, Math.floor(radii.length * 0.94))] ?? 1;
-  const scale = 150 / Math.max(1, percentileRadius);
-  nodes.forEach((node) => {
-    let x = (node.x ?? 0) * scale;
-    let y = (node.y ?? 0) * scale;
-    let z = (node.z ?? 0) * scale;
-    const radius = Math.hypot(x, y, z);
-    if (radius > 205) {
-      const clamp = 205 / radius;
-      x *= clamp;
-      y *= clamp;
-      z *= clamp;
-    }
-    node.x = x;
-    node.y = y;
-    node.z = z;
-  });
+  return {
+    nodes, links, stars,
+    groups: layout.groups,
+    isolatedCount: layout.isolatedCount,
+    extentX: layout.extentX,
+    extentY: layout.extentY
+  };
 }
 
 function drawGalaxyCanvas(
   canvas: HTMLCanvasElement,
   scene: GalaxyScene,
   camera: GalaxyCamera,
-  time: number
+  time: number,
+  selectedGroup: number,
+  crossLinks: boolean
 ): GalaxyCanvasPoint[] {
-  const rect = canvas.getBoundingClientRect();
-  const width = Math.max(300, rect.width);
-  const height = Math.max(340, rect.height);
+  const { width, height } = canvas.getBoundingClientRect();
+  if (width < 1 || height < 1) return [];
   const ratio = Math.min(2, window.devicePixelRatio || 1);
   const pixelWidth = Math.round(width * ratio);
   const pixelHeight = Math.round(height * ratio);
@@ -1439,18 +1419,21 @@ function drawGalaxyCanvas(
   context.fillStyle = background;
   context.fillRect(0, 0, width, height);
 
-  const yaw = camera.yaw + time * 0.035;
+  const cosYaw = Math.cos(camera.yaw);
+  const sinYaw = Math.sin(camera.yaw);
+  const cosPitch = Math.cos(camera.pitch);
+  const sinPitch = Math.sin(camera.pitch);
+  const baseScale = Math.min(
+    width / (scene.extentX * 2 + 40),
+    height / (scene.extentY * 2 + 55)
+  ) * camera.zoom;
   const project = (x: number, y: number, z: number): ProjectedPoint => {
-    const cosYaw = Math.cos(yaw);
-    const sinYaw = Math.sin(yaw);
-    const cosPitch = Math.cos(camera.pitch);
-    const sinPitch = Math.sin(camera.pitch);
     const rotatedX = x * cosYaw + z * sinYaw;
     const yawZ = -x * sinYaw + z * cosYaw;
     const rotatedY = y * cosPitch - yawZ * sinPitch;
     const rotatedZ = y * sinPitch + yawZ * cosPitch;
     const perspective = 430 / Math.max(150, 430 + rotatedZ);
-    const scale = (Math.min(width, height) / 410) * camera.zoom * perspective;
+    const scale = baseScale * (0.72 + perspective * 0.28);
     return {
       x: width / 2 + rotatedX * scale,
       y: height / 2 + rotatedY * scale,
@@ -1470,15 +1453,28 @@ function drawGalaxyCanvas(
   });
   context.globalAlpha = 1;
 
+  scene.groups.forEach((group, index) => {
+    const point = project(group.x, group.y, group.z);
+    const radius = group.radius * point.scale * 1.28;
+    const glow = context.createRadialGradient(point.x, point.y, 0, point.x, point.y, radius);
+    glow.addColorStop(0, group.color + "65");
+    glow.addColorStop(0.52, group.color + "28");
+    glow.addColorStop(1, group.color + "00");
+    context.globalAlpha = selectedGroup === allGalaxies || selectedGroup === index ? 0.2 : 0.028;
+    context.fillStyle = glow;
+    context.fillRect(point.x - radius, point.y - radius, radius * 2, radius * 2);
+  });
+  context.globalAlpha = 1;
+
   const points = scene.nodes.map((node): GalaxyCanvasPoint => {
-    const projected = project(node.x ?? 0, node.y ?? 0, node.z ?? 0);
+    const projected = project(node.x, node.y, node.z);
     return {
       node,
       x: projected.x,
       y: projected.y,
       radius:
         (1.65 + Math.min(4.6, Math.log2(node.degree + 2))) *
-        Math.max(0.58, projected.scale),
+        Math.max(0.43, projected.scale) * (node.group === isolatedGalaxy ? 0.42 : 0.59),
       depth: projected.depth
     };
   });
@@ -1488,12 +1484,12 @@ function drawGalaxyCanvas(
     const source = pointById.get(link.source.id);
     const target = pointById.get(link.target.id);
     if (!source || !target) return;
-    const depthFactor = Math.max(
-      0.28,
-      Math.min(1, 0.72 - (source.depth + target.depth) / 900)
-    );
-    context.strokeStyle = `rgba(174, 151, 255, ${0.2 + depthFactor * 0.34})`;
-    context.lineWidth = 0.55 + depthFactor * 0.7;
+    const sameGroup = link.source.group === link.target.group;
+    if (!sameGroup && !crossLinks) return;
+    if (selectedGroup !== allGalaxies &&
+        link.source.group !== selectedGroup && link.target.group !== selectedGroup) return;
+    context.strokeStyle = sameGroup ? link.source.color + "30" : "#90a2c329";
+    context.lineWidth = sameGroup ? 0.68 : 0.85;
     context.beginPath();
     context.moveTo(source.x, source.y);
     context.lineTo(target.x, target.y);
@@ -1502,15 +1498,16 @@ function drawGalaxyCanvas(
 
   const particleStride = Math.max(1, Math.ceil(scene.links.length / 180));
   scene.links.forEach((link, index) => {
-    if (index % particleStride !== 0) return;
+    if (index % particleStride !== 0 || link.source.group !== link.target.group) return;
+    if (selectedGroup !== allGalaxies && link.source.group !== selectedGroup) return;
     const progress = (time * 0.09 + link.phase) % 1;
     const point = project(
-      (link.source.x ?? 0) + ((link.target.x ?? 0) - (link.source.x ?? 0)) * progress,
-      (link.source.y ?? 0) + ((link.target.y ?? 0) - (link.source.y ?? 0)) * progress,
-      (link.source.z ?? 0) + ((link.target.z ?? 0) - (link.source.z ?? 0)) * progress
+      link.source.x + (link.target.x - link.source.x) * progress,
+      link.source.y + (link.target.y - link.source.y) * progress,
+      link.source.z + (link.target.z - link.source.z) * progress
     );
     context.globalAlpha = 0.72;
-    context.fillStyle = "#ff5aa6";
+    context.fillStyle = link.source.color;
     context.beginPath();
     context.arc(point.x, point.y, Math.max(0.7, point.scale * 1.15), 0, Math.PI * 2);
     context.fill();
@@ -1521,9 +1518,11 @@ function drawGalaxyCanvas(
     .sort((left, right) => right.depth - left.depth)
     .forEach((point) => {
       context.shadowColor = point.node.color;
-      context.shadowBlur = 5 + point.radius;
+      context.shadowBlur = 3 + point.radius;
       context.fillStyle = point.node.color;
-      context.globalAlpha = Math.max(0.52, Math.min(0.96, 0.78 - point.depth / 900));
+      const inFocus = selectedGroup === allGalaxies || selectedGroup === point.node.group;
+      const opacity = Math.max(0.52, Math.min(0.96, 0.78 - point.depth / 900));
+      context.globalAlpha = inFocus ? (point.node.group === isolatedGalaxy ? 0.56 : opacity) : 0.13;
       context.beginPath();
       context.arc(point.x, point.y, point.radius, 0, Math.PI * 2);
       context.fill();
@@ -1546,11 +1545,6 @@ function seededRandom(seed: number): () => number {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return state / 0x100000000;
   };
-}
-
-function galaxyColor(path: string): string {
-  const palette = ["#ff4f9a", "#b78cff", "#6dd6ff", "#f4a4d2", "#f7d76d"];
-  return palette[stableHash(path) % palette.length]!;
 }
 
 function stableHash(value: string): number {

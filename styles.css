@@ -622,7 +622,11 @@
 
 .aurora-galaxy-graph canvas {
   display: block;
-  outline: none;
+}
+
+.aurora-galaxy-graph canvas:focus-visible {
+  outline: 2px solid var(--aurora-accent-blue);
+  outline-offset: -3px;
 }
 
 .aurora-galaxy-canvas {
@@ -645,7 +649,7 @@
   z-index: 5;
   top: var(--aurora-tooltip-top, 48px);
   left: var(--aurora-tooltip-left, 12px);
-  max-width: 160px;
+  max-width: min(160px, calc(100% - 12px));
   padding: 5px 7px;
   overflow: hidden;
   color: #f1f3f8;
@@ -656,6 +660,60 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
+}
+
+.aurora-galaxy-controls {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  border-top: 1px solid var(--aurora-border);
+}
+
+.aurora-galaxy-group {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+}
+
+.aurora-galaxy-group-marker {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: var(--aurora-galaxy-group-color, var(--aurora-text-muted));
+}
+
+.aurora-galaxy-group select.dropdown {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  font-size: 11px;
+  text-overflow: ellipsis;
+}
+
+.aurora-galaxy-controls .aurora-galaxy-button {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 0;
+  color: var(--aurora-text-muted);
+}
+
+.aurora-galaxy-controls .aurora-galaxy-button[aria-pressed="true"] {
+  color: var(--aurora-accent-blue);
+}
+
+.aurora-galaxy-controls .aurora-galaxy-button[hidden] {
+  display: none;
+}
+
+.aurora-galaxy-controls .aurora-galaxy-button svg {
+  width: 14px;
+  height: 14px;
 }
 
 .aurora-heatmap-grid {
